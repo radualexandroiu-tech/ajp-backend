@@ -1,53 +1,81 @@
 // ================================================================
-// AJP - TEST ISOLAT pentru noul portal CSM (portal.csm1909.ro / ECRIS V)
+// AJP - TEST ISOLAT pentru noul portal CSM (portal.csm1909.ro / ECRIS V) - versiunea 2 (diagnostic)
 // Nu modifica nimic in aplicatie si nu scrie nimic in baza de date.
-// Face doar 2 cereri de CITIRE pentru un singur dosar si arata ce raspunde serverul.
+// Face cereri de CITIRE si arata EXACT de ce esueaza conexiunea, daca esueaza.
 // Folosire: deschide in browser https://ajp-backend.vercel.app/api/test-csm
+// Dupa test, fisierul se sterge din GitHub.
 // ================================================================
 
-// Varianta simplificata: fara parola, blocata pe un singur dosar de test (392/176/2025).
-// Dupa test, fisierul se sterge din GitHub.
 const NUMAR_TEST = '392/176/2025';
 const BASE = 'https://portal-be.csm1909.ro/api';
 
-async function postJson(url, body) {
+function descrieEroare(e) {
+  const c = e && e.cause;
+  return {
+    nume: e && e.name,
+    mesaj: String((e && e.message) || e),
+    cauzaCod: c && (c.code || c.errno) || null,
+    cauzaMesaj: c && c.message || null
+  };
+}
+
+async function cerere(url, optiuni, timeoutMs) {
   const ctrl = new AbortController();
-  const t = setTimeout(() => ctrl.abort(), 15000);
+  const t = setTimeout(() => ctrl.abort(), timeoutMs || 12000);
   const started = Date.now();
   try {
-    const r = await fetch(url, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        'Accept': 'application/json',
-        'User-Agent': 'AJP-v2 (agenda personala avocat; test)'
-      },
-      body: JSON.stringify(body),
-      signal: ctrl.signal
-    });
+    const r = await fetch(url, Object.assign({ signal: ctrl.signal }, optiuni || {}));
     const text = await r.text();
     let json = null;
     try { json = JSON.parse(text); } catch (e) {}
-    return { ok: r.ok, status: r.status, ms: Date.now() - started, json, textStart: json ? null : text.slice(0, 300) };
+    return { ok: r.ok, status: r.status, ms: Date.now() - started, json, textStart: json ? null : text.slice(0, 200) };
   } catch (e) {
-    return { ok: false, status: 0, ms: Date.now() - started, error: String(e && e.message || e) };
+    return { ok: false, status: 0, ms: Date.now() - started, eroare: descrieEroare(e) };
   } finally {
     clearTimeout(t);
   }
 }
 
-module.exports = async function handler(req, res) {
-  const numar = NUMAR_TEST;
-
-  const out = { numarCautat: numar, pas1_cautare: null, pas2_dosar: null };
-
-  // PAS 1: cautare dupa numar (fara instanta)
-  const s = await postJson(BASE + '/Cautare/CautaDosare', {
-    institutie_id: null, numarDosar: numar, numeParte: '', dataStartDosar: null, dataStopDosar: null
+function postJson(url, body) {
+  return cerere(url, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      'Accept': 'application/json',
+      'User-Agent': 'AJP-v2 (agenda personala avocat; test)'
+    },
+    body: JSON.stringify(body)
   });
-  const lista = Array.isArray(s.json) ? s.json : [];
+}
+
+function scurt(r) {
+  return { status: r.status, ms: r.ms, eroare: r.eroare || null, textStart: r.textStart || null };
+}
+
+module.exports = async function handler(req, res) {
+  const out = {
+    numarCautat: NUMAR_TEST,
+    regiuneVercel: process.env.VERCEL_REGION || null,
+    versiuneNode: process.version
+  };
+
+  // Teste de conexiune, in paralel: portalul nou (API + pagina), plus portal.just.ro ca "martor" (stim ca merge)
+  const [api, front, martor] = await Promise.all([
+    postJson(BASE + '/Cautare/CautaDosare', {
+      institutie_id: null, numarDosar: NUMAR_TEST, numeParte: '', dataStartDosar: null, dataStopDosar: null
+    }),
+    cerere('https://portal.csm1909.ro/', { headers: { 'User-Agent': 'AJP-v2 (test)' } }),
+    cerere('https://portal.just.ro/', { headers: { 'User-Agent': 'AJP-v2 (test)' } })
+  ]);
+
+  out.conexiune = {
+    portalNou_API: scurt(api),
+    portalNou_pagina: scurt(front),
+    portalVechi_martor: scurt(martor)
+  };
+
+  const lista = Array.isArray(api.json) ? api.json : [];
   out.pas1_cautare = {
-    status: s.status, ms: s.ms, eroare: s.error || null, raspunsNonJson: s.textStart || null,
     nrRezultate: lista.length,
     rezultate: lista.slice(0, 5).map(d => ({
       dosarId: d.dosarId, numarDosar: d.numarDosar, institutieId: d.institutieId,
@@ -55,12 +83,11 @@ module.exports = async function handler(req, res) {
     }))
   };
 
-  // PAS 2: fisa primului rezultat
   if (lista.length > 0 && lista[0].dosarId != null) {
     const d = await postJson(BASE + '/Dosar', { dosarId: String(lista[0].dosarId), utilizatorId: null });
     const j = d.json && typeof d.json === 'object' ? d.json : null;
     out.pas2_dosar = {
-      status: d.status, ms: d.ms, eroare: d.error || null, raspunsNonJson: d.textStart || null,
+      status: d.status, ms: d.ms, eroare: d.eroare || null, textStart: d.textStart || null,
       dataUltimaModificare: j ? j.dataUltimaModificare : null,
       stadiu: j ? j.denumireStadiuProcesual : null,
       nrParti: j && Array.isArray(j.parti) ? j.parti.length : null,
@@ -73,9 +100,8 @@ module.exports = async function handler(req, res) {
     };
   }
 
-  const reusit = out.pas1_cautare.status === 200 && out.pas1_cautare.nrRezultate > 0 &&
-    out.pas2_dosar && out.pas2_dosar.status === 200;
+  const reusit = api.status === 200 && lista.length > 0 && out.pas2_dosar && out.pas2_dosar.status === 200;
   return res.status(200).json({ ok: true, reusit: !!reusit, ...out });
 };
 
-module.exports.config = { maxDuration: 30 };
+module.exports.config = { maxDuration: 40 };
